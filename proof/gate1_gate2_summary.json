@@ -1,0 +1,59 @@
+{
+  "hardware": "2x NVIDIA RTX PRO 6000 Blackwell Workstation Edition (sm_120, 188 SMs, 96 GB each)",
+  "cuda_toolchain": "CUDA 13.3 (nvcc V13.3.73), PyTorch 2.14.1+cu130",
+  "gate1_bit_exactness": {
+    "cases_checked": 291,
+    "failures": 0,
+    "instantiations": "all K=1..8 x cb=0..3 (32 instantiations)",
+    "batch_sizes": [
+      1,
+      17,
+      188,
+      189,
+      564,
+      4608
+    ],
+    "edge_cases": [
+      "zeros",
+      "tied_const",
+      "tied_pattern",
+      "extreme_pm10",
+      "overflow_pm65000_no_crash"
+    ],
+    "idx_diff": 0,
+    "max_w_diff": 0.0,
+    "benchmark_4608_tiles_cb1_mcg_ms": {
+      "K2": {
+        "baseline_ms": 103.32,
+        "optimized_ms": 41.82,
+        "speedup": 2.47
+      },
+      "K3": {
+        "baseline_ms": 87.25,
+        "optimized_ms": 40.22,
+        "speedup": 2.17
+      },
+      "K4": {
+        "baseline_ms": 68.2,
+        "optimized_ms": 37.18,
+        "speedup": 1.83
+      }
+    }
+  },
+  "gate2_multigpu_determinism": {
+    "workload": "16 experts (gate+up K=3, down K=4), H=1024, I=512",
+    "two_gpu_run_a_vs_b": {
+      "tensor_diffs": 0,
+      "max_perr_diff": 0.0
+    },
+    "one_gpu_vs_two_gpu": {
+      "tensor_diffs": 0,
+      "max_perr_diff": 0.0
+    },
+    "one_gpu_opt_vs_baseline_proxy_err_mean": {
+      "baseline": 0.00570893,
+      "optimized": 0.00570895,
+      "delta": 1.53e-08
+    }
+  }
+}

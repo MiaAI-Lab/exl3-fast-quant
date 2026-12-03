@@ -1,0 +1,1084 @@
+--- a/exllamav3/exllamav3_ext/quant/comp_units/quantize_tiles_instances.cuh
++++ b/exllamav3/exllamav3_ext/quant/comp_units/quantize_tiles_instances.cuh
+@@ -3,7 +3,7 @@
+ #include <cuda_fp16.h>
+ #include <stdint.h>
+ 
+-typedef void (*fp_quantize_tiles_kernel)(const float*, float*, uint16_t*, half*, uint16_t*);
++typedef void (*fp_quantize_tiles_kernel)(const float*, float*, uint16_t*, half*, uint8_t*);
+ 
+ fp_quantize_tiles_kernel quantize_tiles_kernel_k1_cb0();
+ fp_quantize_tiles_kernel quantize_tiles_kernel_k1_cb1();
+--- a/exllamav3/exllamav3_ext/quant/quantize_tiles_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/quantize_tiles_kernel.cuh
+@@ -11,140 +11,240 @@
+ #include "../util.cuh"
+ #include "codebook.cuh"
+ 
+-#define QUANTIZE_TILES_NUM_THREADS 512
+ #ifndef H_INF
+ #define H_INF __ushort_as_half(0x7c00)
+ #endif
+ 
++template <int K>
++constexpr int quantize_tiles_num_threads()
++{
++    return (K == 2) ? 1024 : 512;
++}
++
++template <int K>
++constexpr int quantize_tiles_min_blocks()
++{
++    return (K == 2) ? 1 : 3;
++}
++
++template <int K>
++constexpr int quantize_tiles_edges_bytes()
++{
++    constexpr int edges = 65536 >> K;
++    if constexpr (K <= 2) return edges >> 2;
++    else if constexpr (K <= 4) return edges >> 1;
++    else return edges;
++}
++
++__device__ __forceinline__
++void update_min_h2(half2 err2, uint32_t k_packed, half2& min_err2, uint32_t& min_k_packed)
++{
++    uint32_t m = __hlt2_mask(err2, min_err2);
++    uint32_t e_u = *reinterpret_cast<const uint32_t*>(&err2);
++    uint32_t min_u = *reinterpret_cast<const uint32_t*>(&min_err2);
++    min_u = (e_u & m) | (min_u & ~m);
++    min_err2 = *reinterpret_cast<const half2*>(&min_u);
++    min_k_packed = (k_packed & m) | (min_k_packed & ~m);
++}
++
+ template <int K, int cb>
+-__global__ __launch_bounds__(QUANTIZE_TILES_NUM_THREADS, 2)
++__global__ __launch_bounds__(quantize_tiles_num_threads<K>(), quantize_tiles_min_blocks<K>())
+ void quantize_tiles_kernel
+ (
+     const float* __restrict__ input_tiles_ptr,
+     float* __restrict__ output_tiles_ptr,
+     uint16_t* __restrict__ output_indices_ptr,
+     half* __restrict__ temp_costs_ptr,
+-    uint16_t* __restrict__ temp_edges_ptr
++    uint8_t* __restrict__ temp_edges_ptr
+ )
+ {
+     extern __shared__ uint8_t shbuf[];
+     uint8_t* sh = shbuf;
+ 
++    constexpr int NUM_THREADS = quantize_tiles_num_threads<K>();
+     constexpr int Kr = 16 - K;
+     constexpr int max_q = 1 << K;
+     constexpr int edges = 65536 >> K;
++    constexpr int edges_bytes = quantize_tiles_edges_bytes<K>();
++    constexpr int in_edge_step = edges >> K;
+ 
+     const int tile_idx = blockIdx.x;
+     const int thread = threadIdx.x;
+-    const float* input_tile = input_tiles_ptr + 256 * tile_idx;
+-    float* output_tile = output_tiles_ptr + 256 * tile_idx;
+-    uint16_t* output_indices = output_indices_ptr + 256 * tile_idx;
+-    uint16_t* temp_edges = temp_edges_ptr + 256 * edges * tile_idx;
+-
+-    half* sh_input_tile = (half*) sh; sh += 256 * sizeof(half);
++    const float* input_tile = input_tiles_ptr + (size_t)256 * tile_idx;
++    float* output_tile = output_tiles_ptr + (size_t)256 * tile_idx;
++    uint16_t* output_indices = output_indices_ptr + (size_t)256 * tile_idx;
++    uint8_t* temp_edges = temp_edges_ptr + (size_t)256 * edges_bytes * tile_idx;
++
++    half* sh_input_tile = (half*) sh;
++    uint16_t* sh_encoded = (uint16_t*) sh; // aliases sh_input_tile; only used during final backward()
++    sh += 256 * sizeof(half);
+     half* sh_min = (half*) sh; sh += 32 * sizeof(half);
+     int* sh_idx = (int*) sh; sh += 32 * sizeof(int);
+ 
+     half* sh_temp_costs = (half*) sh;
+-    half* temp_costs = K >= 2 ? sh_temp_costs : temp_costs_ptr + 2 * edges * tile_idx;
++    half* temp_costs = K >= 2 ? sh_temp_costs : temp_costs_ptr + (size_t)2 * edges * tile_idx;
+     half* temp_costs_inc = temp_costs + edges;
+ 
+     if (thread < 256) sh_input_tile[thread] = __float2half_rn(input_tile[thread]);
+     __syncthreads();
+ 
+-    auto forward = [&](int roll, int pre_state)
++    auto store_packed_edges = [&](int ri, int out_edge_idx, uint32_t min_k_a, uint32_t min_k_b)
++    {
++        uint32_t k0 = min_k_a & 0xFFFFu;
++        uint32_t k1 = min_k_a >> 16;
++        uint32_t k2 = min_k_b & 0xFFFFu;
++        uint32_t k3 = min_k_b >> 16;
++        uint8_t* row_ptr = temp_edges + (size_t)edges_bytes * ri;
++        if constexpr (K <= 2)
++        {
++            row_ptr[out_edge_idx >> 2] = (uint8_t)(k0 | (k1 << 2) | (k2 << 4) | (k3 << 6));
++        }
++        else if constexpr (K <= 4)
++        {
++            uint16_t packed = (uint16_t)((k0 | (k1 << 4)) | ((k2 | (k3 << 4)) << 8));
++            reinterpret_cast<uint16_t*>(row_ptr)[out_edge_idx >> 2] = packed;
++        }
++        else
++        {
++            uint32_t packed = k0 | (k1 << 8) | (k2 << 16) | (k3 << 24);
++            reinterpret_cast<uint32_t*>(row_ptr)[out_edge_idx >> 2] = packed;
++        }
++    };
++
++    auto decode_init_4 = [&](int out_edge_idx, uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3, half2& dec_a, half2& dec_b)
++    {
++        if constexpr (cb == 1)
++        {
++            p0 = mul_const_u32<0xCBAC1FEDu>(out_edge_idx);
++            p1 = p0 + 0xCBAC1FEDu;
++            p2 = p1 + 0xCBAC1FEDu;
++            p3 = p2 + 0xCBAC1FEDu;
++            dec_a = decode_mcg_product_2(p0, p1);
++            dec_b = decode_mcg_product_2(p2, p3);
++        }
++        else if constexpr (cb == 2)
++        {
++            p0 = (uint32_t)out_edge_idx * 0x83DCD12Du;
++            p1 = p0 + 0x83DCD12Du;
++            p2 = p1 + 0x83DCD12Du;
++            p3 = p2 + 0x83DCD12Du;
++            dec_a = decode_mul1_product_2(p0, p1);
++            dec_b = decode_mul1_product_2(p2, p3);
++        }
++        else if constexpr (cb == 3)
++        {
++            p0 = mul_const_u32<0xCBAC1FEDu>(out_edge_idx);
++            p1 = p0 + 0xCBAC1FEDu;
++            p2 = p1 + 0xCBAC1FEDu;
++            p3 = p2 + 0xCBAC1FEDu;
++            dec_a = decode_mcg_e4m3_product_2(p0, p1);
++            dec_b = decode_mcg_e4m3_product_2(p2, p3);
++        }
++        else
++        {
++            dec_a = decode_3inst_2<cb>(out_edge_idx, out_edge_idx + 1);
++            dec_b = decode_3inst_2<cb>(out_edge_idx + 2, out_edge_idx + 3);
++        }
++    };
++
++    auto decode_step_4 = [&](int k, int out_edge_idx, uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3, half2& dec_a, half2& dec_b)
++    {
++        if constexpr (cb == 1)
++        {
++            constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
++            p0 += product_step;
++            p1 += product_step;
++            p2 += product_step;
++            p3 += product_step;
++            dec_a = decode_mcg_product_2(p0, p1);
++            dec_b = decode_mcg_product_2(p2, p3);
++        }
++        else if constexpr (cb == 2)
++        {
++            constexpr uint32_t product_step = 0x83DCD12Du << Kr;
++            p0 += product_step;
++            p1 += product_step;
++            p2 += product_step;
++            p3 += product_step;
++            dec_a = decode_mul1_product_2(p0, p1);
++            dec_b = decode_mul1_product_2(p2, p3);
++        }
++        else if constexpr (cb == 3)
++        {
++            constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
++            p0 += product_step;
++            p1 += product_step;
++            p2 += product_step;
++            p3 += product_step;
++            dec_a = decode_mcg_e4m3_product_2(p0, p1);
++            dec_b = decode_mcg_e4m3_product_2(p2, p3);
++        }
++        else
++        {
++            const int state0 = (k << Kr) | out_edge_idx;
++            dec_a = decode_3inst_2<cb>(state0, state0 + 1);
++            dec_b = decode_3inst_2<cb>(state0 + 2, state0 + 3);
++        }
++    };
++
++    auto forward = [&](int roll, int pre_state, bool skip_first_half_edges)
+     {
+         int ri = roll & 255;
+         half* t = temp_costs;
+         temp_costs = temp_costs_inc;
+         temp_costs_inc = t;
+ 
+-        for (int out_edge_idx = 2 * thread; out_edge_idx < edges; out_edge_idx += 2 * QUANTIZE_TILES_NUM_THREADS)
+         {
+             const half2 w2 = __half2half2(sh_input_tile[ri]);
+-            int in_edge_idx = out_edge_idx >> K;
+-            uint32_t product0 = 0;
+-            uint32_t product1 = 0;
+-            half2 decoded2;
+-            if constexpr (cb == 1)
+-            {
+-                product0 = mul_const_u32<0xCBAC1FEDu>(out_edge_idx);
+-                product1 = product0 + 0xCBAC1FEDu;
+-                decoded2 = decode_mcg_product_2(product0, product1);
+-            }
+-            else if constexpr (cb == 2)
+-            {
+-                product0 = out_edge_idx * 0x83DCD12Du;
+-                product1 = product0 + 0x83DCD12Du;
+-                decoded2 = decode_mul1_product_2(product0, product1);
+-            }
+-            else if constexpr (cb == 3)
+-            {
+-                product0 = mul_const_u32<0xCBAC1FEDu>(out_edge_idx);
+-                product1 = product0 + 0xCBAC1FEDu;
+-                decoded2 = decode_mcg_e4m3_product_2(product0, product1);
+-            }
+-            else
+-            {
+-                decoded2 = decode_3inst_2<cb>(out_edge_idx, out_edge_idx + 1);
+-            }
+-            half2 dh2 = __hsub2(decoded2, w2);
+-            half2 min_err2 = __hmul2(dh2, dh2);
+-            if (pre_state >= 0 && in_edge_idx != pre_state) min_err2 = __half2half2(H_INF);
+-            int min_in_edge0 = in_edge_idx;
+-            int min_in_edge1 = in_edge_idx;
+-
+-            #pragma unroll
+-            for (int k = 1; k < max_q; ++k)
++            for (int out_edge_idx = 4 * thread; out_edge_idx < edges; out_edge_idx += 4 * NUM_THREADS)
+             {
+-                const int state0 = (k << Kr) | out_edge_idx;
+-                in_edge_idx = state0 >> K;
+-                if constexpr (cb == 1)
+-                {
+-                    // MCG multiplication is linear modulo 2^32 across successive branch states.
+-                    constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
+-                    product0 += product_step;
+-                    product1 += product_step;
+-                    decoded2 = decode_mcg_product_2(product0, product1);
+-                }
+-                else if constexpr (cb == 2)
+-                {
+-                    // The mul1 multiplication is equally linear modulo 2^32.
+-                    constexpr uint32_t product_step = 0x83DCD12Du << Kr;
+-                    product0 += product_step;
+-                    product1 += product_step;
+-                    decoded2 = decode_mul1_product_2(product0, product1);
+-                }
+-                else if constexpr (cb == 3)
+-                {
+-                    // Same MCG stepping as cb 1; only the decode epilogue differs.
+-                    constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
+-                    product0 += product_step;
+-                    product1 += product_step;
+-                    decoded2 = decode_mcg_e4m3_product_2(product0, product1);
+-                }
+-                else
++                int in_edge_a = out_edge_idx >> K;
++                int in_edge_b = (K == 1) ? (in_edge_a + 1) : in_edge_a;
++                uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
++                half2 dec_a, dec_b;
++                decode_init_4(out_edge_idx, p0, p1, p2, p3, dec_a, dec_b);
++
++                half2 dh_a = __hsub2(dec_a, w2);
++                half2 dh_b = __hsub2(dec_b, w2);
++                half2 min_err_a = __hmul2(dh_a, dh_a);
++                half2 min_err_b = __hmul2(dh_b, dh_b);
++                if (pre_state >= 0)
+                 {
+-                    decoded2 = decode_3inst_2<cb>(state0, state0 + 1);
++                    if (in_edge_a != pre_state) min_err_a = __half2half2(H_INF);
++                    if (in_edge_b != pre_state) min_err_b = __half2half2(H_INF);
+                 }
+-                dh2 = __hsub2(decoded2, w2);
+-                half2 err2 = __hmul2(dh2, dh2);
+-                if (pre_state >= 0 && in_edge_idx != pre_state) err2 = __half2half2(H_INF);
+-                if (__hlt(__low2half(err2), __low2half(min_err2)))
++                uint32_t min_k_a = 0;
++                uint32_t min_k_b = 0;
++
++                #pragma unroll
++                for (int k = 1; k < max_q; ++k)
+                 {
+-                    min_err2 = __halves2half2(__low2half(err2), __high2half(min_err2));
+-                    min_in_edge0 = in_edge_idx;
++                    in_edge_a += in_edge_step;
++                    if constexpr (K == 1) in_edge_b += in_edge_step;
++                    else in_edge_b = in_edge_a;
++
++                    decode_step_4(k, out_edge_idx, p0, p1, p2, p3, dec_a, dec_b);
++                    dh_a = __hsub2(dec_a, w2);
++                    dh_b = __hsub2(dec_b, w2);
++                    half2 err_a = __hmul2(dh_a, dh_a);
++                    half2 err_b = __hmul2(dh_b, dh_b);
++                    if (pre_state >= 0)
++                    {
++                        if (in_edge_a != pre_state) err_a = __half2half2(H_INF);
++                        if (in_edge_b != pre_state) err_b = __half2half2(H_INF);
++                    }
++                    const uint32_t k_packed = (uint32_t)k | ((uint32_t)k << 16);
++                    update_min_h2(err_a, k_packed, min_err_a, min_k_a);
++                    update_min_h2(err_b, k_packed, min_err_b, min_k_b);
+                 }
+-                if (__hlt(__high2half(err2), __high2half(min_err2)))
++
++                reinterpret_cast<half2*>(temp_costs)[out_edge_idx >> 1] = min_err_a;
++                reinterpret_cast<half2*>(temp_costs)[(out_edge_idx >> 1) + 1] = min_err_b;
++                if (!skip_first_half_edges)
+                 {
+-                    min_err2 = __halves2half2(__low2half(min_err2), __high2half(err2));
+-                    min_in_edge1 = in_edge_idx;
++                    store_packed_edges(ri, out_edge_idx, min_k_a, min_k_b);
+                 }
+             }
+-
+-            reinterpret_cast<half2*>(temp_costs)[out_edge_idx >> 1] = min_err2;
+-            temp_edges[edges * ri + out_edge_idx] = (uint16_t) min_in_edge0;
+-            temp_edges[edges * ri + out_edge_idx + 1] = (uint16_t) min_in_edge1;
+         }
+         __syncthreads();
+ 
+@@ -155,76 +255,50 @@
+             temp_costs = temp_costs_inc;
+             temp_costs_inc = t;
+ 
+-            for (int out_edge_idx = 2 * thread; out_edge_idx < edges; out_edge_idx += 2 * QUANTIZE_TILES_NUM_THREADS)
++            const half2 w2 = __half2half2(sh_input_tile[ri]);
++            const bool write_edges = (!skip_first_half_edges) || (i >= 128);
++
++            for (int out_edge_idx = 4 * thread; out_edge_idx < edges; out_edge_idx += 4 * NUM_THREADS)
+             {
+-                const half2 w2 = __half2half2(sh_input_tile[ri]);
+-                int in_edge_idx = out_edge_idx >> K;
+-                uint32_t product0 = 0;
+-                uint32_t product1 = 0;
+-                half2 decoded2;
+-                if constexpr (cb == 1)
+-                {
+-                    product0 = mul_const_u32<0xCBAC1FEDu>(out_edge_idx);
+-                    product1 = product0 + 0xCBAC1FEDu;
+-                    decoded2 = decode_mcg_product_2(product0, product1);
+-                }
+-                else if constexpr (cb == 2)
+-                {
+-                    product0 = out_edge_idx * 0x83DCD12Du;
+-                    product1 = product0 + 0x83DCD12Du;
+-                    decoded2 = decode_mul1_product_2(product0, product1);
+-                }
+-                else
+-                {
+-                    decoded2 = decode_3inst_2<cb>(out_edge_idx, out_edge_idx + 1);
+-                }
+-                half2 dh2 = __hsub2(decoded2, w2);
+-                half2 min_err2 = __hfma2(dh2, dh2, __half2half2(temp_costs_inc[in_edge_idx]));
+-                int min_in_edge0 = in_edge_idx;
+-                int min_in_edge1 = in_edge_idx;
++                int in_edge_a = out_edge_idx >> K;
++                int in_edge_b = (K == 1) ? (in_edge_a + 1) : in_edge_a;
++                uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
++                half2 dec_a, dec_b;
++                decode_init_4(out_edge_idx, p0, p1, p2, p3, dec_a, dec_b);
++
++                half2 dh_a = __hsub2(dec_a, w2);
++                half2 dh_b = __hsub2(dec_b, w2);
++                half2 inc_a = __half2half2(temp_costs_inc[in_edge_a]);
++                half2 inc_b = (K == 1) ? __half2half2(temp_costs_inc[in_edge_b]) : inc_a;
++                half2 min_err_a = __hfma2(dh_a, dh_a, inc_a);
++                half2 min_err_b = __hfma2(dh_b, dh_b, inc_b);
++                uint32_t min_k_a = 0;
++                uint32_t min_k_b = 0;
+ 
+                 #pragma unroll
+                 for (int k = 1; k < max_q; ++k)
+                 {
+-                    const int state0 = (k << Kr) | out_edge_idx;
+-                    in_edge_idx = state0 >> K;
+-                    if constexpr (cb == 1)
+-                    {
+-                        // MCG multiplication is linear modulo 2^32 across successive branch states.
+-                        constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
+-                        product0 += product_step;
+-                        product1 += product_step;
+-                        decoded2 = decode_mcg_product_2(product0, product1);
+-                    }
+-                    else if constexpr (cb == 2)
+-                    {
+-                        // The mul1 multiplication is equally linear modulo 2^32.
+-                        constexpr uint32_t product_step = 0x83DCD12Du << Kr;
+-                        product0 += product_step;
+-                        product1 += product_step;
+-                        decoded2 = decode_mul1_product_2(product0, product1);
+-                    }
+-                    else
+-                    {
+-                        decoded2 = decode_3inst_2<cb>(state0, state0 + 1);
+-                    }
+-                    dh2 = __hsub2(decoded2, w2);
+-                    half2 err2 = __hfma2(dh2, dh2, __half2half2(temp_costs_inc[in_edge_idx]));
+-                    if (__hlt(__low2half(err2), __low2half(min_err2)))
+-                    {
+-                        min_err2 = __halves2half2(__low2half(err2), __high2half(min_err2));
+-                        min_in_edge0 = in_edge_idx;
+-                    }
+-                    if (__hlt(__high2half(err2), __high2half(min_err2)))
+-                    {
+-                        min_err2 = __halves2half2(__low2half(min_err2), __high2half(err2));
+-                        min_in_edge1 = in_edge_idx;
+-                    }
+-                }
++                    in_edge_a += in_edge_step;
++                    if constexpr (K == 1) in_edge_b += in_edge_step;
+ 
+-                reinterpret_cast<half2*>(temp_costs)[out_edge_idx >> 1] = min_err2;
+-                temp_edges[edges * ri + out_edge_idx] = (uint16_t) min_in_edge0;
+-                temp_edges[edges * ri + out_edge_idx + 1] = (uint16_t) min_in_edge1;
++                    decode_step_4(k, out_edge_idx, p0, p1, p2, p3, dec_a, dec_b);
++                    dh_a = __hsub2(dec_a, w2);
++                    dh_b = __hsub2(dec_b, w2);
++                    inc_a = __half2half2(temp_costs_inc[in_edge_a]);
++                    inc_b = (K == 1) ? __half2half2(temp_costs_inc[in_edge_b]) : inc_a;
++                    half2 err_a = __hfma2(dh_a, dh_a, inc_a);
++                    half2 err_b = __hfma2(dh_b, dh_b, inc_b);
++                    const uint32_t k_packed = (uint32_t)k | ((uint32_t)k << 16);
++                    update_min_h2(err_a, k_packed, min_err_a, min_k_a);
++                    update_min_h2(err_b, k_packed, min_err_b, min_k_b);
++                }
++
++                reinterpret_cast<half2*>(temp_costs)[out_edge_idx >> 1] = min_err_a;
++                reinterpret_cast<half2*>(temp_costs)[(out_edge_idx >> 1) + 1] = min_err_b;
++                if (write_edges)
++                {
++                    store_packed_edges(ri, out_edge_idx, min_k_a, min_k_b);
++                }
+             }
+             __syncthreads();
+         }
+@@ -233,37 +307,65 @@
+     auto argmin_cost = [&]()
+     {
+         // Preserve the historical 1024-thread tie-breaking order.
+-        half local_min0 = H_INF;
+-        half local_min1 = H_INF;
+-        int local_idx0 = -1;
+-        int local_idx1 = -1;
+-        for (int e = thread; e < edges; e += 2 * QUANTIZE_TILES_NUM_THREADS)
++        const int lane_id = thread & 31;
++        const int warp_id = thread >> 5;
++
++        if constexpr (NUM_THREADS == 1024)
+         {
+-            half v = temp_costs_inc[e];
+-            if (__hlt(v, local_min0)) { local_min0 = v; local_idx0 = e; }
++            half local_min = H_INF;
++            int local_idx = -1;
++            for (int e = thread; e < edges; e += 1024)
++            {
++                half v = temp_costs_inc[e];
++                if (__hlt(v, local_min)) { local_min = v; local_idx = e; }
++            }
++            #pragma unroll
++            for (int offset = 16; offset > 0; offset >>= 1)
++            {
++                half other_min = __shfl_down_sync(0xffffffff, local_min, offset);
++                int other_idx = __shfl_down_sync(0xffffffff, local_idx, offset);
++                if (__hlt(other_min, local_min)) { local_min = other_min; local_idx = other_idx; }
++            }
++            if (lane_id == 0)
++            {
++                sh_min[warp_id] = local_min;
++                sh_idx[warp_id] = local_idx;
++            }
+         }
+-        for (int e = thread + QUANTIZE_TILES_NUM_THREADS; e < edges; e += 2 * QUANTIZE_TILES_NUM_THREADS)
++        else
+         {
+-            half v = temp_costs_inc[e];
+-            if (__hlt(v, local_min1)) { local_min1 = v; local_idx1 = e; }
++            half local_min0 = H_INF;
++            half local_min1 = H_INF;
++            int local_idx0 = -1;
++            int local_idx1 = -1;
++            for (int e = thread; e < edges; e += 2 * NUM_THREADS)
++            {
++                half v = temp_costs_inc[e];
++                if (__hlt(v, local_min0)) { local_min0 = v; local_idx0 = e; }
++            }
++            for (int e = thread + NUM_THREADS; e < edges; e += 2 * NUM_THREADS)
++            {
++                half v = temp_costs_inc[e];
++                if (__hlt(v, local_min1)) { local_min1 = v; local_idx1 = e; }
++            }
++            #pragma unroll
++            for (int offset = 16; offset > 0; offset >>= 1)
++            {
++                half other_min0 = __shfl_down_sync(0xffffffff, local_min0, offset);
++                int other_idx0 = __shfl_down_sync(0xffffffff, local_idx0, offset);
++                if (__hlt(other_min0, local_min0)) { local_min0 = other_min0; local_idx0 = other_idx0; }
++                half other_min1 = __shfl_down_sync(0xffffffff, local_min1, offset);
++                int other_idx1 = __shfl_down_sync(0xffffffff, local_idx1, offset);
++                if (__hlt(other_min1, local_min1)) { local_min1 = other_min1; local_idx1 = other_idx1; }
++            }
++            if (lane_id == 0)
++            {
++                sh_min[warp_id] = local_min0;
++                sh_idx[warp_id] = local_idx0;
++                sh_min[16 + warp_id] = local_min1;
++                sh_idx[16 + warp_id] = local_idx1;
++            }
+         }
+-
+-        const int lane_id = thread & 31;
+-        const int warp_id = thread >> 5;
+-        #pragma unroll
+-        for (int offset = 16; offset > 0; offset >>= 1)
+-        {
+-            half other_min0 = __shfl_down_sync(0xffffffff, local_min0, offset);
+-            int other_idx0 = __shfl_down_sync(0xffffffff, local_idx0, offset);
+-            if (__hlt(other_min0, local_min0)) { local_min0 = other_min0; local_idx0 = other_idx0; }
+-            half other_min1 = __shfl_down_sync(0xffffffff, local_min1, offset);
+-            int other_idx1 = __shfl_down_sync(0xffffffff, local_idx1, offset);
+-            if (__hlt(other_min1, local_min1)) { local_min1 = other_min1; local_idx1 = other_idx1; }
+-        }
+-        sh_min[warp_id] = local_min0;
+-        sh_idx[warp_id] = local_idx0;
+-        sh_min[16 + warp_id] = local_min1;
+-        sh_idx[16 + warp_id] = local_idx1;
+         __syncthreads();
+ 
+         int local_idx = 0;
+@@ -278,6 +380,7 @@
+                 int other_idx = __shfl_down_sync(0xffffffff, local_idx, offset);
+                 if (__hlt(other_min, local_min)) { local_min = other_min; local_idx = other_idx; }
+             }
++            if (local_idx < 0) local_idx = 0;
+         }
+         return local_idx;
+     };
+@@ -289,24 +392,43 @@
+             for (int i = 255; i >= 0; --i)
+             {
+                 const int ri = (i + roll) & 255;
+-                const int prev_edge = (int) temp_edges[edges * ri + edge];
+-                const int encoded = (prev_edge << K) | edge;
++                const uint8_t* row_ptr = temp_edges + (size_t)edges_bytes * ri;
++                int k;
++                if constexpr (K <= 2)
++                {
++                    k = (row_ptr[edge >> 2] >> ((edge & 3) * 2)) & 3;
++                }
++                else if constexpr (K <= 4)
++                {
++                    k = (row_ptr[edge >> 1] >> ((edge & 1) * 4)) & 15;
++                }
++                else
++                {
++                    k = (int) row_ptr[edge];
++                }
++                const int prev_edge = (k << (16 - 2 * K)) | (edge >> K);
++                const int encoded = (k << Kr) | edge;
+                 edge = prev_edge;
+                 if (write)
+                 {
+-                    output_indices[ri] = (uint16_t) encoded;
+-                    output_tile[ri] = __half2float(decode_3inst<cb>(encoded));
++                    sh_encoded[ri] = (uint16_t) encoded;
+                 }
+                 else if (ri == 0) break;
+             }
++            sh_idx[0] = edge;
+         }
+-        if (thread == 0) sh_idx[0] = edge;
+         __syncthreads();
++        if (write && thread < 256)
++        {
++            const uint16_t enc = sh_encoded[thread];
++            output_indices[thread] = enc;
++            output_tile[thread] = __half2float(decode_3inst<cb>(enc));
++        }
+         return sh_idx[0];
+     };
+ 
+-    forward(128, -1);
++    forward(128, -1, true);
+     int end_state = backward(128, false, argmin_cost());
+-    forward(0, end_state);
++    forward(0, end_state, false);
+     backward(0, true, end_state);
+ }
+--- a/exllamav3/exllamav3_ext/quant/quantize.cu
++++ b/exllamav3/exllamav3_ext/quant/quantize.cu
+@@ -49,6 +49,7 @@
+     TORCH_CHECK(K >= 1 && K <= 8, "quantize_tiles K must be in range 1..8");
+ 
+     const int edges = 65536 >> K;
++    const int edges_bytes = (K <= 2) ? (edges >> 2) : (K <= 4 ? (edges >> 1) : edges);
+     const int num_tiles = input_tiles.size(0);
+     if (!num_tiles) return;
+ 
+@@ -56,14 +57,13 @@
+     TORCH_CHECK_DIM(temp_costs, 3);
+     TORCH_CHECK_SIZE(temp_costs, 1, 2);
+     TORCH_CHECK_SIZE(temp_costs, 2, edges);
+-    TORCH_CHECK_DTYPE(temp_edges, kShort);
++    TORCH_CHECK_DTYPE(temp_edges, kByte);
+     TORCH_CHECK_DIM(temp_edges, 3);
+     TORCH_CHECK_SIZE(temp_edges, 1, 256);
+-    TORCH_CHECK_SIZE(temp_edges, 2, edges);
++    TORCH_CHECK_SIZE(temp_edges, 2, edges_bytes);
+ 
+-    int device;
+-    cudaGetDevice(&device);
+-    const int max_batch_size = MIN((int) temp_costs.size(0), 2 * DevCtx::instance().get_num_sms(device));
++    const int max_batch_size = MIN((int) temp_costs.size(0), (int) temp_edges.size(0));
++    const int num_threads = (K == 2) ? 1024 : 512;
+     const int shmem = (K >= 2 ? 2 * edges * sizeof(half) : 0) + 512 + 64 + 128;
+     int cb = 0;
+     if (mcg && mul1) cb = 3;        // TrellisMX; see reconstruct.cu
+@@ -76,13 +76,13 @@
+     for (int batch_i = 0; batch_i < num_tiles; batch_i += max_batch_size)
+     {
+         const int bsz = MIN(max_batch_size, num_tiles - batch_i);
+-        kernel<<<bsz, NUM_THREADS, shmem, stream>>>
++        kernel<<<bsz, num_threads, shmem, stream>>>
+         (
+-            ((const float*) input_tiles.data_ptr()) + 256 * batch_i,
+-            ((float*) output_tiles.data_ptr()) + 256 * batch_i,
+-            ((uint16_t*) output_indices.data_ptr()) + 256 * batch_i,
++            ((const float*) input_tiles.data_ptr()) + (size_t)256 * batch_i,
++            ((float*) output_tiles.data_ptr()) + (size_t)256 * batch_i,
++            ((uint16_t*) output_indices.data_ptr()) + (size_t)256 * batch_i,
+             (half*) temp_costs.data_ptr(),
+-            (uint16_t*) temp_edges.data_ptr()
++            (uint8_t*) temp_edges.data_ptr()
+         );
+         cuda_check(cudaPeekAtLastError());
+     }
+--- a/exllamav3/modules/quant/exl3_lib/quantize.py
++++ b/exllamav3/modules/quant/exl3_lib/quantize.py
+@@ -59,15 +59,19 @@
+ 
+ @lru_cache
+ def get_temp_buffers(device, K: int):
+-    # The kernel runs one block per tile and caps each wave at min(temp_costs.size(0), 2 * SMs). At K >= 4 the
+-    # temp buffers are cheap enough to size for full occupancy on large GPUs (+17% throughput on GB202 at big
+-    # batches); at lower K, temp_edges is multiple GB already and 256 stays the cap
+-    max_batch_size = 256
+-    if K >= 4:
+-        mp_count = torch.cuda.get_device_properties(device).multi_processor_count
++    # temp_edges is bit-packed (2 bits/edge for K<=2, 4 bits/edge for K=3..4, 8 bits/edge for K>=5),
++    # so we can size each wave to >= 4*SMs (K=2) or 6*SMs (K>=3) without blowing VRAM.
++    edges = 65536 >> K
++    edges_bytes = (edges >> 2) if K <= 2 else ((edges >> 1) if K <= 4 else edges)
++    mp_count = torch.cuda.get_device_properties(device).multi_processor_count
++    if K == 1:
+         max_batch_size = max(256, 2 * mp_count)
+-    temp_costs = torch.zeros((max_batch_size, 2, 65536 >> K), dtype = torch.half, device = device)
+-    temp_edges = torch.zeros((max_batch_size, 256, 65536 >> K), dtype = torch.short, device = device)
++    elif K == 2:
++        max_batch_size = max(256, 4 * mp_count)
++    else:
++        max_batch_size = max(256, 6 * mp_count)
++    temp_costs = torch.empty((max_batch_size, 2, edges), dtype = torch.half, device = device)
++    temp_edges = torch.empty((max_batch_size, 256, edges_bytes), dtype = torch.uint8, device = device)
+     return temp_costs, temp_edges
+ 
+ 
+@@ -86,8 +90,8 @@
+     trellismx = "trellismx" in quant_args
+     mcg = "mcg" in quant_args or trellismx
+     mul1 = "mul1" in quant_args or trellismx
+-    quantized_tiles = torch.zeros_like(tiles)
+-    quantized_idx = torch.zeros_like(tiles, dtype = torch.short)
++    quantized_tiles = torch.empty_like(tiles)
++    quantized_idx = torch.empty_like(tiles, dtype = torch.short)
+     temp_costs, temp_edges = get_temp_buffers(tiles.device, K)
+     ext.quantize_tiles(
+         tiles,
+@@ -372,13 +376,7 @@
+     assert k % had_dim == 0
+     assert x.dtype == torch.float
+     had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
+-    num_blocks = k // had_dim
+-    for i in range(num_blocks):
+-        start = i * had_dim
+-        end = start + had_dim
+-        block = x[start:end, :]  # shape (had_dim, n)
+-        block_transformed = had @ block.view(had_dim, n)
+-        x[start:end, :] = block_transformed
++    x.copy_((had @ x.view(-1, had_dim, n)).view(k, n))
+ 
+ 
+ def blockwise_preapply_had_r_(x: torch.Tensor, had_dim):
+@@ -386,13 +384,7 @@
+     assert n % had_dim == 0
+     assert x.dtype == torch.float
+     had = get_hadamard_dt(had_dim, x.device, x.dtype, 1 / math.sqrt(had_dim))
+-    num_blocks = n // had_dim
+-    for i in range(num_blocks):
+-        start = i * had_dim
+-        end = start + had_dim
+-        block = x[:, start:end]  # shape (k, had_dim)
+-        block_transformed = block @ had
+-        x[:, start:end] = block_transformed
++    x.copy_((x.view(k, -1, had_dim) @ had).view(k, n))
+ 
+ 
+ def save_failed_cholesky(H: torch.Tensor, quant_args: dict, debug_info: dict | None):
+@@ -480,17 +472,14 @@
+     # Invert each diagonal block
+     DL = torch.linalg.inv(DL)
+ 
+-    # Multiply each block's column with its inverse
+-    L = L.view(n, m, b)
+-    for i in range(m):
+-        L[:, i, :] = L[:, i, :] @ DL[i, :, :]  # TODO: Could maybe be L[m * b:, i, :]?
+-    L = L.reshape(n, n).contiguous()
++    # Multiply each block's column with its inverse (batched matmul instead of Python loop)
++    L = torch.bmm(L.view(n, m, b).transpose(0, 1), DL).transpose(0, 1).reshape(n, n).contiguous()
+ 
+     # Insert block identity matrices along the diagonal.
+     # TODO: Figure out if this is necessary. Diagonal blocks should already be identities after previous step
+-    L_block = L.view(m, b, m, b).permute(0, 2, 1,3)
+-    dr = torch.arange(m)
+-    L_block[dr, dr] = torch.stack([torch.eye(b, device = L.device, dtype = H.dtype)] * m)
++    L_block = L.view(m, b, m, b).permute(0, 2, 1, 3)
++    dr = torch.arange(m, device = L.device)
++    L_block[dr, dr] = torch.eye(b, device = L.device, dtype = L.dtype)
+ 
+     return L, H  # , D.to(DL.device)
+ 
+@@ -837,10 +826,27 @@
+     return weight_q, encoded
+ 
+ 
+-finalize_capture_H_mutex = threading.Lock()
++_H_data_locks_mutex = threading.Lock()
++
++def _get_H_data_lock(H_data: dict) -> threading.Lock:
++    lock = H_data.get("_lock")
++    if lock is None:
++        with _H_data_locks_mutex:
++            lock = H_data.get("_lock")
++            if lock is None:
++                lock = threading.Lock()
++                H_data["_lock"] = lock
++    return lock
++
++
++def _make_gen(quant_args: dict, device) -> torch.Generator | None:
++    if "seed" in quant_args:
++        return torch.Generator(device = device).manual_seed(quant_args["seed"])
++    return None
++
+ 
+-def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
+-    with finalize_capture_H_mutex:
++def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool, generator: torch.Generator | None = None):
++    with _get_H_data_lock(H_data):
+ 
+         if H_data["H"].is_meta:
+             H_data["L"] = None
+@@ -850,7 +856,8 @@
+ 
+             H = H_data["H"]
+             k = H.shape[0]
+-            su = (torch.randn(k, device = H_data["device"]).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
++            gen = generator if generator is not None else _make_gen(quant_args, H_data["device"])
++            su = (torch.randn(k, device = H_data["device"], generator = gen).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
+             H_data["su"] = su
+ 
+             return True, None, None, su, None
+@@ -899,8 +906,11 @@
+ 
+         # Random sign flips for input channel, fixed for the first linear layer to quantize with this H
+         k = H.shape[0]
+-        su = H_data["forced_su"].to(H.device) if "forced_su" in H_data else \
+-            (torch.randn(k, device = H.device).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
++        if "forced_su" in H_data:
++            su = H_data["forced_su"].to(H.device)
++        else:
++            gen = generator if generator is not None else _make_gen(quant_args, H.device)
++            su = (torch.randn(k, device = H.device, generator = gen).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
+         H_data["su"] = su
+ 
+         # Input had
+@@ -926,8 +936,9 @@
+         H_data["L"] = L
+ 
+         # H is no longer needed except to compute proxy error so move to CPU
+-        H = H.cpu()
+-        H_data["H"] = H.cpu()
++        if H.is_cuda:
++            H = H.cpu()
++        H_data["H"] = H
+ 
+         H_data["finalized"] = True
+         H_data["diag"] = diag
+@@ -1307,9 +1318,6 @@
+         assert weight.dtype == torch.float
+         tiles_k = weight.shape[0] // 16
+ 
+-        if "seed" in quant_args:
+-            torch.manual_seed(quant_args["seed"])
+-
+         devices = quant_args["devices"]
+         if weight.device != torch.device(devices[0]):
+             weight = weight.to(devices[0])
+@@ -1317,8 +1325,11 @@
+         device = weight.device if swap_to_device is None else swap_to_device
+         k, n = weight.shape
+ 
++        # Thread-local per-device RNG so concurrent multi-GPU workers never clobber global CUDA RNG
++        gen = _make_gen(quant_args, device)
++
+         # Get H, LDL decomp. and input/output sign flips
+-        q_fallback, H, L, su, H_diag = finalize_capture_H(H_data, quant_args, verbose)
++        q_fallback, H, L, su, H_diag = finalize_capture_H(H_data, quant_args, verbose, generator = gen)
+         if H is not None and H.is_cuda:
+             H = H.to(device)
+         if L is not None and L.is_cuda:
+@@ -1327,7 +1338,7 @@
+             su = su.to(device)
+         if H_diag is not None and H_diag.is_cuda:
+             H_diag = H_diag.to(device)
+-        sv = (torch.randn(n, device = device).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
++        sv = (torch.randn(n, device = device, generator = gen).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
+ 
+         # Move stored L to CPU (if not already), move working L to device
+         if H_data["L"] is not None:
+@@ -1502,15 +1513,15 @@
+     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
+     with ProgressBar(progress_text, 100) as pb:
+ 
+-        # Finalize Hessians, replicating the serial path's per-tensor RNG stream. Fallback tensors are
+-        # handled individually by quantize_exl3
++        # Finalize Hessians, replicating the serial path's per-tensor RNG stream using thread-local Generators.
++        # Fallback tensors are handled individually by quantize_exl3
+         finalized = []
+         batch_idx = []
+         for t in range(n_t):
+             qa = quant_args_list[t]
+-            if "seed" in qa:
+-                torch.manual_seed(qa["seed"])
+-            q_fallback, H, L, su, H_diag = finalize_capture_H(H_datas[t], qa, verbose)
++            h_dev = H_datas[t]["H"].device if not H_datas[t]["H"].is_meta else H_datas[t]["device"]
++            gen = _make_gen(qa, h_dev)
++            q_fallback, H, L, su, H_diag = finalize_capture_H(H_datas[t], qa, verbose, generator = gen)
+             if q_fallback:
+                 finalized.append(None)
+             else:
+@@ -1528,8 +1539,6 @@
+         regs = {}
+         for t in batch_idx:
+             qa = quant_args_list[t]
+-            if "seed" in qa:
+-                torch.manual_seed(qa["seed"])
+             H, L, su, H_diag = finalized[t]
+             weight = weights[t]
+             if weight.device != device:
+@@ -1538,7 +1547,8 @@
+                 su = su.to(device)
+             if H_diag is not None and H_diag.is_cuda:
+                 H_diag = H_diag.to(device)
+-            sv = (torch.randn(weight.shape[1], device = device).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
++            gen = _make_gen(qa, device)
++            sv = (torch.randn(weight.shape[1], device = device, generator = gen).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
+             apply_out_scales, weight_r, _, su, sv = regularize(
+                 weight, su, sv, qa, verbose, H_diag, None, skip_g_scale = True)
+             regs[t] = [weight_r, su, sv, apply_out_scales]
+@@ -1562,81 +1572,127 @@
+         progress_text = None if not progress_str else progress_str.replace("<step>", "Quantizing")
+         pb.new_task(progress_text, tiles_k)
+ 
++        # Group tensors sharing the same H_data object (e.g. gate_proj + up_proj per expert) so LDLQ
++        # concatenates them along dim=1 under one L, halving Ls VRAM and baddbmm traffic.
++        groups_map = {}
++        groups = []
++        for t in batch_idx:
++            hid = id(H_datas[t])
++            if hid not in groups_map:
++                g = []
++                groups_map[hid] = g
++                groups.append(g)
++            groups_map[hid].append(t)
++
+         # Quantize
+-        if shared_H:
+-            L = finalized[batch_idx[0]][1].to(device)
+-            widths = [regs[t][0].shape[1] for t in batch_idx]
+-            weight_r_cat = torch.cat([regs[t][0] for t in batch_idx], dim = 1)
+-            for t in batch_idx:
++        weight_rs_map = {}
++        weight_qs_map = {}
++        encodeds_map = {}
++        if len(groups) == 1:
++            g = groups[0]
++            L = finalized[g[0]][1].to(device)
++            widths = [regs[t][0].shape[1] for t in g]
++            weight_r_cat = torch.cat([regs[t][0] for t in g], dim = 1)
++            for t in g:
+                 regs[t][0] = None
+             weight_q_cat, encoded_cat = ldlq(weight_r_cat, L, qa0, pb)
+             del L
+-            weight_rs = list(torch.split(weight_r_cat, widths, dim = 1))
+-            weight_qs = list(torch.split(weight_q_cat, widths, dim = 1))
+-            encodeds = list(torch.split(encoded_cat, [w // 16 for w in widths], dim = 1))
++            for t, wr, wq, enc in zip(
++                g,
++                torch.split(weight_r_cat, widths, dim = 1),
++                torch.split(weight_q_cat, widths, dim = 1),
++                torch.split(encoded_cat, [w // 16 for w in widths], dim = 1),
++            ):
++                weight_rs_map[t] = wr
++                weight_qs_map[t] = wq
++                encodeds_map[t] = enc
+         else:
+-            Ls = torch.stack([finalized[t][1].to(device) for t in batch_idx])
+-            weight_r_stack = torch.stack([regs[t][0] for t in batch_idx])
+-            for t in batch_idx:
+-                regs[t][0] = None
+-            weight_q_stack, encoded_stack = ldlq_batched(weight_r_stack, Ls, qa0, pb)
+-            del Ls
+-            weight_rs = list(weight_r_stack.unbind(0))
+-            weight_qs = list(weight_q_stack.unbind(0))
+-            encodeds = list(encoded_stack.unbind(0))
++            group_widths = [[regs[t][0].shape[1] for t in g] for g in groups]
++            group_totals = [sum(ws) for ws in group_widths]
++            if len(set(group_totals)) == 1 and any(len(g) > 1 for g in groups):
++                Ls = torch.stack([finalized[g[0]][1].to(device) for g in groups])
++                weight_r_stack = torch.stack([torch.cat([regs[t][0] for t in g], dim = 1) for g in groups])
++                for t in batch_idx:
++                    regs[t][0] = None
++                weight_q_stack, encoded_stack = ldlq_batched(weight_r_stack, Ls, qa0, pb)
++                del Ls
++                for gi, g in enumerate(groups):
++                    ws = group_widths[gi]
++                    for t, wr, wq, enc in zip(
++                        g,
++                        torch.split(weight_r_stack[gi], ws, dim = 1),
++                        torch.split(weight_q_stack[gi], ws, dim = 1),
++                        torch.split(encoded_stack[gi], [w // 16 for w in ws], dim = 1),
++                    ):
++                        weight_rs_map[t] = wr
++                        weight_qs_map[t] = wq
++                        encodeds_map[t] = enc
++                del weight_r_stack, weight_q_stack, encoded_stack
++            else:
++                Ls = torch.stack([finalized[t][1].to(device) for t in batch_idx])
++                weight_r_stack = torch.stack([regs[t][0] for t in batch_idx])
++                for t in batch_idx:
++                    regs[t][0] = None
++                weight_q_stack, encoded_stack = ldlq_batched(weight_r_stack, Ls, qa0, pb)
++                del Ls
++                for bi, t in enumerate(batch_idx):
++                    weight_rs_map[t] = weight_r_stack[bi]
++                    weight_qs_map[t] = weight_q_stack[bi]
++                    encodeds_map[t] = encoded_stack[bi]
++                del weight_r_stack, weight_q_stack, encoded_stack
+ 
+         pb.update(tiles_k)
+ 
+-        # Per-tensor metrics and packing
+-        Hd = None
+-        for bi, t in enumerate(batch_idx):
+-            qa = quant_args_list[t]
+-            _, su, sv, apply_out_scales = regs[t]
+-            if shared_H:
+-                if Hd is None:
+-                    Hd = finalized[t][0].to(device)
+-            else:
+-                Hd = finalized[t][0].to(device)
+-            try:
+-                E = weight_rs[bi] - weight_qs[bi]
+-                num = block_trace(E, Hd)
+-                E = None
+-                den = block_trace(weight_rs[bi], Hd)
+-                proxy_err = num / max(den, 1e-8)
+-            except torch.OutOfMemoryError:
+-                E = None
+-                proxy_err = -1.0
+-            weight_rs[bi] = None
+-            weight_qs[bi] = None
+-
+-            suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
+-            svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
+-            trellis = pack_trellis(encodeds[bi].contiguous(), qa)
+-            encodeds[bi] = None
+-
+-            out_tensors = {
+-                "suh": suh,
+-                "svh": svh,
+-                "trellis": trellis,
+-            }
+-            if qa.get("trellismx"):
+-                out_tensors.update({
+-                    "trellismx": torch.tensor(codebook_trellismx_mult, dtype = torch.uint32).view(torch.int)
+-                })
+-            if qa.get("mcg"):
+-                out_tensors.update({
+-                    "mcg": torch.tensor(codebook_mcg_mult, dtype = torch.uint32).view(torch.int)
++        # Per-tensor metrics and packing (reuse Hd across tensors sharing the same H_data)
++        for g in groups:
++            Hd = finalized[g[0]][0].to(device)
++            for t in g:
++                qa = quant_args_list[t]
++                _, su, sv, apply_out_scales = regs[t]
++                wr = weight_rs_map.pop(t)
++                wq = weight_qs_map.pop(t)
++                enc = encodeds_map.pop(t)
++                try:
++                    E = wr - wq
++                    num = block_trace(E, Hd)
++                    E = None
++                    den = block_trace(wr, Hd)
++                    proxy_err = num / max(den, 1e-8)
++                except torch.OutOfMemoryError:
++                    E = None
++                    proxy_err = -1.0
++                wr = None
++                wq = None
++
++                suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
++                svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
++                trellis = pack_trellis(enc.contiguous(), qa)
++                enc = None
++
++                out_tensors = {
++                    "suh": suh,
++                    "svh": svh,
++                    "trellis": trellis,
++                }
++                if qa.get("trellismx"):
++                    out_tensors.update({
++                        "trellismx": torch.tensor(codebook_trellismx_mult, dtype = torch.uint32).view(torch.int)
++                    })
++                if qa.get("mcg"):
++                    out_tensors.update({
++                        "mcg": torch.tensor(codebook_mcg_mult, dtype = torch.uint32).view(torch.int)
++                    })
++                if qa.get("mul1"):
++                    out_tensors.update({
++                        "mul1": torch.tensor(codebook_mul1_mult, dtype = torch.uint32).view(torch.int)
++                    })
++
++                qa.update({
++                    "apply_out_scales": apply_out_scales,
++                    "g_scale": g_scales[t],
++                    "q_fallback": False,
+                 })
+-            if qa.get("mul1"):
+-                out_tensors.update({
+-                    "mul1": torch.tensor(codebook_mul1_mult, dtype = torch.uint32).view(torch.int)
+-                })
+-
+-            qa.update({
+-                "apply_out_scales": apply_out_scales,
+-                "g_scale": g_scales[t],
+-                "q_fallback": False,
+-            })
+-            results[t] = (proxy_err, out_tensors)
++                results[t] = (proxy_err, out_tensors)
++            Hd = None
+ 
+     return results
