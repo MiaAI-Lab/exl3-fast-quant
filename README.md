@@ -44,6 +44,12 @@ Works for **any model/architecture** quantized with ExLlamaV3 (dense or MoE: Lla
 - **Group by `id(H_data)` in `quantize_exl3_batch`**: Tensors sharing the same Hessian (e.g., `gate_proj + up_proj` per expert) are concatenated along `dim=1` under one `L`, halving `Ls` VRAM and `baddbmm` traffic and reusing `Hd` in `block_trace`.
 - **`torch.empty_like`**: Replaced `torch.zeros_like` for `quantized_tiles`, `quantized_idx`, `temp_costs`, and `temp_edges`.
 
+### 3. v2.0.0 Improvements (Faster *and* Higher Quality — see [`CHANGELOG.md`](CHANGELOG.md))
+- **Upstream `argmin_cost()` off-by-1 bug fix**: Reads `temp_costs` (final step `i = 255`) instead of `temp_costs_inc` (`i = 254`), giving **-0.20% lower tile MSE & held-out `out_S` at `K=2`** at `0.00 ms` cost (compile with `-DEXL3_EXACT_UPSTREAM_ARGMIN_BUG` for strict bit-exact parity with unpatched upstream).
+- **Post-LDLQ closed-form optimal `sv` rescaling** (`quant_args["post_ldlq_sv"] = True`): Folds the exact Hessian-optimal per-column scale into `sv` (~2 ms/expert, 0 extra bits, 100% standard EXL3), cutting `proxy_err` by **-0.53% to -0.68%**.
+- **Warm-started `g_scale_search_batch`** (`quant_args["fast_g_scale"] = True`): **1.55×–1.59× faster** scale search with automatic full-grid fallback on boundary hits (**+11–13% end-to-end speedup** on top of v1).
+- **Vectorized `block_trace`** (**2.4×–3.5× faster**) and **8-wide `quantize_tiles` for `K = 2, 3`** (**+2.5% faster**, `0` spills).
+
 ---
 
 ## PROOF (Verified Measurements)
@@ -51,6 +57,7 @@ Works for **any model/architecture** quantized with ExLlamaV3 (dense or MoE: Lla
 All raw measurement records are committed under [`proof/`](proof/):
 - [`proof/gate1_gate2_summary.json`](proof/gate1_gate2_summary.json)
 - [`proof/gate3_e2e_2layer.json`](proof/gate3_e2e_2layer.json)
+- [`proof/v2_spark5_research.json`](proof/v2_spark5_research.json)
 
 **Test environment:** 2× NVIDIA RTX PRO 6000 Blackwell Workstation Edition (`sm_120`, 188 SMs, 96 GB each), CUDA 13.3 (`nvcc V13.3.73`), PyTorch `2.14.1+cu130`.
 

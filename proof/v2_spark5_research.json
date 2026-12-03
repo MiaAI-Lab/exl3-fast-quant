@@ -1,0 +1,56 @@
+{
+  "hardware": "NVIDIA GB10 (DGX Spark, sm_121, 128 GB unified memory)",
+  "toolchain": "CUDA 13.0, PyTorch 2.14.1+cu130",
+  "workload": "16 real Inkling-2-Mini-Derisked NVFP4 Layer-0 gate experts (2304x1152) + realistic outlier-channel Hessians",
+  "combined_v2_vs_v1": {
+    "K2": {
+      "v1_proxy_err": 0.002680,
+      "v2_proxy_err": 0.002667,
+      "proxy_err_delta_pct": -0.49,
+      "v1_out_S": 0.094917,
+      "v2_out_S": 0.094708,
+      "out_S_delta_pct": -0.22,
+      "time_v1_s": 19.22,
+      "time_v2_s": 17.08,
+      "speedup_over_v1": 1.13
+    },
+    "K3": {
+      "v1_proxy_err": 0.000579,
+      "v2_proxy_err": 0.000576,
+      "proxy_err_delta_pct": -0.63,
+      "v1_out_S": 0.046371,
+      "v2_out_S": 0.046347,
+      "out_S_delta_pct": -0.05,
+      "time_v1_s": 15.70,
+      "time_v2_s": 14.14,
+      "speedup_over_v1": 1.11
+    },
+    "K4": {
+      "v1_proxy_err": 0.000146,
+      "v2_proxy_err": 0.000145,
+      "proxy_err_delta_pct": -0.56,
+      "v1_out_S": 0.023525,
+      "v2_out_S": 0.023526,
+      "out_S_delta_pct": 0.00,
+      "time_v1_s": 15.63,
+      "time_v2_s": 14.07,
+      "speedup_over_v1": 1.11
+    }
+  },
+  "component_benchmarks": {
+    "argmin_cost_fix_mse_delta_pct": { "K2": -0.20, "K3": -0.12, "K4": -0.04 },
+    "post_ldlq_sv_proxy_err_delta_pct": { "K2": -0.68, "K3": -0.55, "K4": -0.53 },
+    "fast_g_scale_speedup": { "K2": 1.59, "K3": 1.54, "K4": 1.55 },
+    "batched_block_trace_speedup": { "K2": 2.45, "K3": 2.91, "K4": 3.46, "max_rel_diff": 2.55e-6 },
+    "eight_wide_kernel_ms_2304_tiles": {
+      "K2": { "4wide_ms": 158.98, "8wide_ms": 155.03, "reg": 64, "stack": 0 },
+      "K3": { "4wide_ms": 144.19, "8wide_ms": 140.64, "reg": 40, "stack": 0 },
+      "K4": { "4wide_ms": 141.46, "8wide_ms": 288.80, "reg": 40, "stack": 256, "kept_4wide": true }
+    }
+  },
+  "rejected_experiments": {
+    "shortened_pass1_W64": { "speedup": 1.31, "mse_delta_pct_K2": 0.66, "reason": "degrades MSE" },
+    "hessian_weighted_g_scale": { "proxy_err_delta_pct_K2": 0.10, "reason": "slightly worse proxy_err" },
+    "two_pass_ldlq": { "proxy_err_delta_pct_K2": -0.33, "reason": "2x slower and worse than single-pass Q1 (-0.68%)" }
+  }
+}
