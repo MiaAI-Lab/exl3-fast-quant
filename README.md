@@ -1,5 +1,7 @@
 # exl3-fast-quant
 
+![exl3-fast-quant](assets/banner.png)
+
 **Bit-exact CUDA & Python speedups for ExLlamaV3 (EXL3) quantization — 1.8×–2.5× faster with zero quality regression.**
 
 This repository contains drop-in optimizations (and a unified `git apply` patch) for `exllamav3`'s trellis quantizer (`quantize_tiles` CUDA kernel + `quantize.py` LDLQ / multi-GPU pipeline). Every CUDA kernel change is verified **100% bit-exact** (`idx_diff == 0`, `max_w_diff == 0.0`) across all 32 `(K, codebook)` instantiations (`K = 1..8`, `cb = 0..3`).
